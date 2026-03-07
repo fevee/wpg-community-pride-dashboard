@@ -6,6 +6,9 @@ import numpy as np
 import requests
 import json
 import random
+import geopandas as gpd
+from shapely.geometry import Point, shape
+import os
 
 # config set up for streamlit
 st.set_page_config(
@@ -21,6 +24,7 @@ def load_css():
         st.markdown(f'<style>{f.read()}</style>', unsafe_allow_html=True)
 
 load_css()
+
 
 # ── Fetch GeoJSON from City of Winnipeg Open Data ─────────────────────────────
 # Primary: query.json endpoint
@@ -75,8 +79,7 @@ def fetch_neighbourhoods():
 
     return None
 
-# ── Seed CPI data for all neighbourhoods ─────────────────────────────────────
-# District mapping based on known Winnipeg geography
+# ── District mapping ─────────────────────────────────────────────────────────
 DISTRICT_MAP = {
     "DOWNTOWN": "Downtown",
     "CENTRAL PARK": "Downtown", "CHINATOWN": "Downtown", "COLONY": "Downtown",
@@ -102,46 +105,200 @@ def get_district(name):
     for key, val in DISTRICT_MAP.items():
         if key in n:
             return val
-    # Rough fallback by first letter groupings
     return "Other"
 
-@st.cache_data(show_spinner=False)
-def build_cpi_data(feature_names):
-    """Generate realistic CPI scores seeded per neighbourhood name."""
-    rows = []
-    rng = random.Random(42)
-    for name in feature_names:
-        district = get_district(name)
-        # Seed values that loosely reflect known Winnipeg character
-        base = rng.uniform(3.5, 9.2)
-        s_rec   = min(10, max(1, base + rng.uniform(-2, 2)))
-        s_eng   = min(10, max(1, base + rng.uniform(-2, 2)))
-        s_evt   = min(10, max(1, base + rng.uniform(-2.5, 2.5)))
-        s_acc   = min(10, max(1, base + rng.uniform(-2, 2)))
-        s_grn   = min(10, max(1, base + rng.uniform(-2, 2)))
-        cpi = round((s_rec + s_eng + s_evt + s_acc + s_grn) / 5, 2)
+# ── CPI helper functions ──────────────────────────────────────────────────────
+def fetch_json(url: str) -> list:
+    response = requests.get(url, timeout=30)
+    response.raise_for_status()
+    return response.json()
 
-        # Realistic raw numbers
-        area = rng.uniform(2.5, 35)
-        pop  = int(rng.uniform(3000, 55000))
-        rows.append({
-            "name": name,
-            "district": district,
-            "cpi": cpi,
-            "score_recreation":    round(s_rec, 2),
-            "score_engagement":    round(s_eng, 2),
-            "score_events":        round(s_evt, 2),
-            "score_accessibility": round(s_acc, 2),
-            "score_greenspace":    round(s_grn, 2),
-            "population": pop,
-            "area_km2": round(area, 1),
-            "rec_complexes":       max(1, int(s_rec * area / 30)),
-            "visitor_count":       int(s_eng * pop / 10),
-            "events_per_month":    max(1, int(s_evt * 2.5)),
-            "transit_stops":       max(2, int(s_acc * area / 12)),
-            "parks":               max(1, int(s_grn * area / 18)),
-        })
-    return pd.DataFrame(rows)
+def normalize_min_max(series: pd.Series) -> pd.Series:
+    """Min-max normalise to [0, 1]. Returns 0 if all values are equal."""
+    mn, mx = series.min(), series.max()
+    if mx == mn:
+        return pd.Series(0.0, index=series.index)
+    return (series - mn) / (mx - mn)
+
+def geometry_from_record(record: dict):
+    """Extract Point geometry from a Socrata recreation record."""
+    if "location" in record and isinstance(record["location"], dict):
+        try:
+            return shape(record["location"])
+        except Exception:
+            pass
+    loc = record.get("location_1")
+    if isinstance(loc, dict) and "longitude" in loc and "latitude" in loc:
+        try:
+            return Point(float(loc["longitude"]), float(loc["latitude"]))
+        except Exception:
+            pass
+    return None
+
+def geometry_from_park_record(record: dict):
+    """
+    Extract geometry from a parks/open-space record.
+    The tx3d-pfxq dataset stores polygons in 'the_geom' or 'multipolygon'.
+    Falls back to a centroid point from lat/lon fields if no polygon found.
+    """
+    for key in ("the_geom", "multipolygon", "geometry", "location"):
+        val = record.get(key)
+        if isinstance(val, dict) and val.get("type") in (
+                "Polygon", "MultiPolygon", "Point", "GeometryCollection"):
+            try:
+                return shape(val)
+            except Exception:
+                pass
+    # Fallback: centroid point from explicit lat/lon columns
+    for lat_key, lon_key in (("latitude", "longitude"), ("lat", "lon"),
+                              ("y", "x"), ("point_y", "point_x")):
+        lat, lon = record.get(lat_key), record.get(lon_key)
+        if lat is not None and lon is not None:
+            try:
+                return Point(float(lon), float(lat))
+            except Exception:
+                pass
+    return None
+
+def build_density_table(
+    points_gdf: gpd.GeoDataFrame,
+    neighbourhoods_gdf: gpd.GeoDataFrame,
+    count_label: str,
+    density_label: str,
+    normalized_label: str,
+) -> pd.DataFrame:
+    """Spatially join points/polygons → neighbourhoods, compute density per 1,000 km²."""
+    join_source = neighbourhoods_gdf[["name", "area_km2", "geometry"]].rename(
+        columns={"name": "neighbourhood"}
+    )
+    # Use intersects so both point and polygon park geometries are counted correctly
+    joined = gpd.sjoin(points_gdf, join_source, how="left", predicate="intersects")
+    counts = (
+        joined.groupby("neighbourhood", dropna=True)
+        .agg(**{count_label: ("neighbourhood", "size"),
+                "area_km2": ("area_km2", "first")})
+        .reset_index()
+    )
+    counts[density_label]    = (counts[count_label] / counts["area_km2"]) * 1000
+    counts[normalized_label] = normalize_min_max(counts[density_label])
+    return counts
+
+@st.cache_data(show_spinner=False)
+def load_cpi_data(_neighbourhoods_gdf):
+    """
+    Fetch live City of Winnipeg data for transit stops, recreation complexes,
+    and green spaces. Compute normalized density scores (0–10) for:
+      - Accessibility  → transit stop density
+      - Recreation     → rec complex density
+      - Greenspace     → green space density
+    Engagement and Events remain as placeholders until those datasets are wired up.
+    """
+    BASE = "https://data.winnipeg.ca/resource"
+
+    # ── Fetch raw records ──────────────────────────────────────────────────────
+    stops_raw      = fetch_json(f"{BASE}/gp3k-am4u.json?$limit=50000")
+    recreation_raw = fetch_json(f"{BASE}/bmi4-vvs2.json")
+    # tx3d-pfxq = "Park and Open Space" — polygon boundaries for every park in Winnipeg
+    greenspace_raw = fetch_json(f"{BASE}/tx3d-pfxq.json?$limit=50000")
+
+    # ── Build GeoDataFrames ────────────────────────────────────────────────────
+    stops_gdf = gpd.GeoDataFrame(
+        pd.DataFrame(stops_raw),
+        geometry=[shape(r["location"]) for r in stops_raw],
+        crs="EPSG:4326",
+    )
+
+    rec_df = pd.DataFrame(recreation_raw)
+    rec_df["geometry"] = [geometry_from_record(r) for r in recreation_raw]
+    rec_df = rec_df.dropna(subset=["geometry"])
+    recreation_gdf = gpd.GeoDataFrame(rec_df, geometry="geometry", crs="EPSG:4326")
+
+    # Parks dataset has polygon geometries — convert to centroids so each park
+    # counts as one point, avoiding double-counting across neighbourhood boundaries.
+    gs_df = pd.DataFrame(greenspace_raw)
+    gs_df["geometry"] = [geometry_from_park_record(r) for r in greenspace_raw]
+    gs_df = gs_df.dropna(subset=["geometry"])
+    gs_df["geometry"] = gs_df["geometry"].apply(
+        lambda g: g.centroid if g.geom_type in ("Polygon", "MultiPolygon") else g
+    )
+    greenspace_gdf = gpd.GeoDataFrame(gs_df, geometry="geometry", crs="EPSG:4326")
+
+    # ── Compute neighbourhood areas ────────────────────────────────────────────
+    nbhd = _neighbourhoods_gdf.copy()
+    nbhd["area_km2"] = nbhd.to_crs("EPSG:32614").geometry.area / 1_000_000
+
+    # ── Density tables ─────────────────────────────────────────────────────────
+    stops_density = build_density_table(
+        stops_gdf, nbhd,
+        count_label="stop_count",
+        density_label="stops_per_1000_km2",
+        normalized_label="normalized_stops_density",
+    )
+    recreation_density = build_density_table(
+        recreation_gdf, nbhd,
+        count_label="complex_count",
+        density_label="complexes_per_1000_km2",
+        normalized_label="normalized_complex_density",
+    )
+    greenspace_density = build_density_table(
+        greenspace_gdf, nbhd,
+        count_label="park_count",
+        density_label="parks_per_1000_km2",
+        normalized_label="normalized_greenspace_density",
+    )
+
+    # ── Merge all three onto a full neighbourhood list ─────────────────────────
+    all_names = pd.DataFrame({"name": nbhd["name"].dropna().unique()})
+
+    df = (
+        all_names
+        .merge(stops_density.rename(columns={"neighbourhood": "name"})[
+            ["name", "stop_count", "stops_per_1000_km2", "normalized_stops_density"]
+        ], on="name", how="left")
+        .merge(recreation_density.rename(columns={"neighbourhood": "name"})[
+            ["name", "complex_count", "complexes_per_1000_km2", "normalized_complex_density"]
+        ], on="name", how="left")
+        .merge(greenspace_density.rename(columns={"neighbourhood": "name"})[
+            ["name", "park_count", "parks_per_1000_km2", "normalized_greenspace_density"]
+        ], on="name", how="left")
+        .merge(nbhd[["name", "area_km2"]].drop_duplicates("name"), on="name", how="left")
+    )
+
+    # Fill missing counts with 0
+    for col in ["stop_count", "complex_count", "park_count",
+                "stops_per_1000_km2", "complexes_per_1000_km2", "parks_per_1000_km2",
+                "normalized_stops_density", "normalized_complex_density",
+                "normalized_greenspace_density"]:
+        df[col] = df[col].fillna(0.0)
+
+    # ── Scores: all on 0–1 scale (normalized density) ────────────────────────
+    df["score_accessibility"] = df["normalized_stops_density"].round(4)
+    df["score_recreation"]    = df["normalized_complex_density"].round(4)
+    df["score_greenspace"]    = df["normalized_greenspace_density"].round(4)
+
+    # ── Placeholder scores on 0–1 scale — replace when data is available ──────
+    rng = np.random.default_rng(seed=42)
+    n   = len(df)
+    df["score_engagement"] = np.round(rng.uniform(0.3, 0.9, n), 4)
+    df["score_events"]     = np.round(rng.uniform(0.3, 0.9, n), 4)
+
+    # ── CPI = mean of all 5 scores (0–1 scale) ──────────────────────────────
+    df["cpi"] = df[[
+        "score_recreation", "score_engagement", "score_events",
+        "score_accessibility", "score_greenspace",
+    ]].mean(axis=1).round(4)
+
+    # ── Metadata columns ──────────────────────────────────────────────────────
+    df["district"]         = df["name"].apply(get_district)
+    df["area_km2"]         = df["area_km2"].fillna(0).round(1)
+    df["population"]       = 0    # not in open data — wire up if available
+    df["rec_complexes"]    = df["complex_count"].astype(int)
+    df["visitor_count"]    = 0
+    df["events_per_month"] = 0
+    df["transit_stops"]    = df["stop_count"].astype(int)
+    df["parks"]            = df["park_count"].astype(int)
+
+    return df.drop_duplicates(subset="name").reset_index(drop=True)
 
 
 # ── CPI colour helpers ────────────────────────────────────────────────────────
@@ -223,12 +380,39 @@ for feat in geojson.get("features", []):
     name = props.get(name_key) or "Unknown"
     feature_names.append(str(name).strip())
 
-df = build_cpi_data(feature_names)
+# ── Build a GeoDataFrame from the already-fetched GeoJSON for spatial joins ──
+valid_features = [f for f in geojson.get("features", []) if f.get("geometry")]
+nbhd_gdf = gpd.GeoDataFrame(
+    [f["properties"] for f in valid_features],
+    geometry=[shape(f["geometry"]) for f in valid_features],
+    crs="EPSG:4326",
+)
+nbhd_gdf["name"] = nbhd_gdf.get(name_key, pd.Series(dtype=str))
+nbhd_gdf = nbhd_gdf[nbhd_gdf["name"].notna() & (nbhd_gdf["name"] != "")].copy()
 
-# Deduplicate — keep first occurrence of each neighbourhood name
-df = df.drop_duplicates(subset="name", keep="first").reset_index(drop=True)
+with st.spinner("⚙️ Fetching live City data and calculating CPI scores…"):
+    try:
+        df = load_cpi_data(nbhd_gdf)
+        st.success(f"✅ CPI calculated for {len(df)} neighbourhoods using live City of Winnipeg data.")
+    except Exception as e:
+        st.warning(f"⚠️ Could not load live CPI data ({e}). Falling back to placeholder scores.")
+        # Fallback — placeholder data so the map still renders
+        rng_fb = np.random.default_rng(42)
+        df = pd.DataFrame({
+            "name":                feature_names,
+            "district":            [get_district(n) for n in feature_names],
+            "score_recreation":    np.round(rng_fb.uniform(0.2, 0.9, len(feature_names)), 4),
+            "score_engagement":    np.round(rng_fb.uniform(0.2, 0.9, len(feature_names)), 4),
+            "score_events":        np.round(rng_fb.uniform(0.2, 0.9, len(feature_names)), 4),
+            "score_accessibility": np.round(rng_fb.uniform(0.2, 0.9, len(feature_names)), 4),
+            "score_greenspace":    np.round(rng_fb.uniform(0.2, 0.9, len(feature_names)), 4),
+            "population": 0, "area_km2": 0.0, "rec_complexes": 0,
+            "visitor_count": 0, "events_per_month": 0, "transit_stops": 0, "parks": 0,
+        })
+        df["cpi"] = df[["score_recreation","score_engagement","score_events",
+                         "score_accessibility","score_greenspace"]].mean(axis=1).round(2)
 
-# Attach CPI back onto features for choropleth
+df = df.drop_duplicates(subset="name").reset_index(drop=True)
 name_to_row = df.set_index("name").to_dict("index")
 
 
@@ -293,15 +477,15 @@ with st.sidebar:
 # WEIGHTED CPI
 # ══════════════════════════════════════════════════════════════════════════════
 total_w = w_rec + w_eng + w_evt + w_acc + w_grn or 1
+# Scores are 0–1; weighted average × 10 gives the 0–10 CPI display value
 df["cpi_weighted"] = (
-    df["score_recreation"]    * w_rec +
-    df["score_engagement"]    * w_eng +
-    df["score_events"]        * w_evt +
-    df["score_accessibility"] * w_acc +
-    df["score_greenspace"]    * w_grn
-) / total_w
-# Normalise to 0-10
-df["cpi_weighted"] = (df["cpi_weighted"] / df["cpi_weighted"].max() * 10).round(2)
+    (df["score_recreation"]    * w_rec +
+     df["score_engagement"]    * w_eng +
+     df["score_events"]        * w_evt +
+     df["score_accessibility"] * w_acc +
+     df["score_greenspace"]    * w_grn)
+    / total_w * 10
+).round(2)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -399,10 +583,10 @@ with map_col:
                 <div><span style='color:#9ca3af'>CPI Score</span><br>
                      <b style='color:{color};font-size:1.15rem'>{cpi_w:.1f}</b><span style='color:#9ca3af'>/10</span></div>
                 <div><span style='color:#9ca3af'>Population</span><br><b>{row['population']:,}</b></div>
-                <div><span style='color:#9ca3af'>🏊 Recreation</span><br><b>{row['score_recreation']:.1f}</b></div>
-                <div><span style='color:#9ca3af'>👥 Engagement</span><br><b>{row['score_engagement']:.1f}</b></div>
-                <div><span style='color:#9ca3af'>🚌 Accessibility</span><br><b>{row['score_accessibility']:.1f}</b></div>
-                <div><span style='color:#9ca3af'>🌿 Greenspace</span><br><b>{row['score_greenspace']:.1f}</b></div>
+                <div><span style='color:#9ca3af'>🏊 Recreation</span><br><b>{row['score_recreation']*10:.1f}</b></div>
+                <div><span style='color:#9ca3af'>👥 Engagement</span><br><b>{row['score_engagement']*10:.1f}</b></div>
+                <div><span style='color:#9ca3af'>🚌 Accessibility</span><br><b>{row['score_accessibility']*10:.1f}</b></div>
+                <div><span style='color:#9ca3af'>🌿 Greenspace</span><br><b>{row['score_greenspace']*10:.1f}</b></div>
             </div>
         </div>
         """
@@ -479,9 +663,9 @@ with panel_col:
         <div class='bar-row'>
             <div class='bar-label'>{lbl}</div>
             <div class='bar-track'>
-                <div class='bar-fill' style='width:{v*10:.0f}%;background:{c}'></div>
+                <div class='bar-fill' style='width:{v*100:.0f}%;background:{c}'></div>
             </div>
-            <div class='bar-score'>{v:.1f}</div>
+            <div class='bar-score'>{v*10:.1f}</div>
         </div>""" for lbl, v, c in bars])
 
         st.markdown(f"""
@@ -531,6 +715,7 @@ tab1, tab2, tab3 = st.tabs(["📊  Neighbourhood Rankings", "📐  CPI Methodolo
 with tab1:
     display_df = df[mask].sort_values("cpi_weighted", ascending=False).reset_index(drop=True)
     display_df.index += 1
+    # Scores are stored as 0–1; multiply by 10 for display
     show = display_df[[
         "name", "district", "cpi_weighted",
         "score_recreation", "score_engagement", "score_events",
@@ -541,7 +726,9 @@ with tab1:
         "score_engagement": "Engagement", "score_events": "Events",
         "score_accessibility": "Accessibility", "score_greenspace": "Greenspace",
         "population": "Population"
-    })
+    }).copy()
+    for col in ["Recreation", "Engagement", "Events", "Accessibility", "Greenspace"]:
+        show[col] = (show[col] * 10).round(1)
 
     def style_cpi(val):
         if val >= 7.5:  return "color:#15803d;font-weight:bold"
